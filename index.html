@@ -567,7 +567,7 @@ function saveTheme(){ applyTheme(); clearTimeout(themeSaveT); themeSaveT=setTime
    ===================================================================== */
 const S = {
   uid:null, me:null, cars:[], reqIn:[], reqOut:[],
-  view:null, pub:null,        // {uid, user, cars} cuando visitas otro garage
+  view:null, pub:null, rawCars:[], privs:{}, privMigrated:false,        // {uid, user, cars} cuando visitas otro garage
   pick:null,        // {purpose:'sell'|'trade', ...}
   page:null, unsub:[], visitUnsub:[], userCache:{}, seen:new Set(JSON.parse(localStorage.getItem('gjmz_seen')||'[]')), firstIn:true, firstOut:true
 };
@@ -671,7 +671,7 @@ function stopAll(){ S.unsub.forEach(f=>{try{f()}catch(e){}}); S.unsub=[]; stopVi
 function stopVisit(){ S.visitUnsub.forEach(f=>{try{f()}catch(e){}}); S.visitUnsub=[]; }
 async function startSession(uid){
   stopAll();
-  Object.assign(S,{uid, me:null, cars:[], reqIn:[], reqOut:[], view:null, pick:null, firstIn:true, firstOut:true});
+  Object.assign(S,{uid, me:null, cars:[], rawCars:[], privs:{}, privMigrated:false, privLoaded:false, reqIn:[], reqOut:[], view:null, pick:null, firstIn:true, firstOut:true});
   let me = await DB.get('users', uid);
   if(!me){ me = {name:'', alias:'', birth:'', photo:'', years:'', series:'', grail:'', kind:'', bio:'', code:'', connections:[], theme:THEME, createdAt:Date.now()}; await DB.set('users', uid, me); me.id=uid; }
   if(me.theme){ THEME = {...DEFAULT_THEME, ...me.theme}; applyTheme(); }
@@ -680,7 +680,8 @@ async function startSession(uid){
   $('#btnMenu').style.backgroundImage = `url('${LOGO_EMBLEM}')`;
   $('#drMode').textContent = MODE==='local' ? 'modo local' : 'en la nube';
   S.unsub.push(DB.watchDoc('users', uid, u => { if(u){ S.me=u; S.userCache[uid]=u; paintMe(); if(S.page==='connect') renderConnect(); } }));
-  S.unsub.push(DB.watch('cars','owner',uid, list => { S.cars = list.sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)); reconcileShare(); renderGarage(); if(S.page==='bodega') renderBodega(); if(S.page==='business') renderBusiness(); }));
+  S.unsub.push(DB.watch('cars','owner',uid, list => { S.rawCars = list.sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)); mergeCars(); reconcileShare(); syncPriv(); }));
+  S.unsub.push(DB.watch('carPriv','owner',uid, list => { const m={}; list.forEach(p=>{ m[p.carId]=p; }); S.privs=m; S.privLoaded=true; mergeCars(); syncPriv(); }));
   S.unsub.push(DB.watch('requests','to',uid, list => { onReqIn(list); }));
   S.unsub.push(DB.watch('requests','from',uid, list => { onReqOut(list); }));
   paintMe(); renderGarage();
@@ -698,7 +699,7 @@ function onReqOut(list){
   if(!S.firstOut){
     list.forEach(r => { const old = S.reqOut.find(o=>o.id===r.id); if(old && old.status==='pending' && r.status!=='pending'){ toast(r.status==='accepted' ? `✅ <b>${esc(r.toName)}</b> aceptó tu solicitud por <b>${esc(r.carName)}</b>. ¡Ya está en tu garage!` : r.status==='rejected' ? `❌ <b>${esc(r.toName)}</b> rechazó tu solicitud por <b>${esc(r.carName)}</b>` : '', 5000); } });
   }
-  S.reqOut = list; S.firstOut=false; if(S.page==='business') renderBusiness(); renderGarage();
+  S.reqOut = list; S.firstOut=false; syncPriv(); if(S.page==='business') renderBusiness(); renderGarage();
 }
 function pendingCount(){ return S.reqIn.filter(r=>r.status==='pending').length; }
 function unseenCount(){ return S.reqIn.filter(r=>r.status==='pending' && !S.seen.has(r.id)).length; }
@@ -733,6 +734,7 @@ function bayHTML(c, i, opts = {}){
     ${sale ? `<span class="sale-tag">${c.sale.mode==='fixed' ? money(c.sale.price) : 'OFERTAS'}</span>` : ''}${pend}
   </div>`;
 }
+const asModel = c => ({...c, name: c.model || c.name || 'Sin modelo'});
 function curList(){ return S.pub ? S.pub.cars : (S.view && !S.pick ? S.view.cars : S.cars); }
 function renderGarage(){
   if(S.pub) return renderPublic();
@@ -800,11 +802,10 @@ async function openCarForm(car){
   openModal(`<div class="sh-top"><b>${editing?'Editar auto':'Nuevo auto'}</b><button class="x" data-close>✕</button></div>
     <label class="f">Imagen de portada *</label>
     <div class="upl" id="uplBox"></div>
-    <label class="f">Nombre del auto *</label><input class="in" id="cName" maxlength="60" placeholder="Ej. '67 Camaro Treasure Hunt" value="${esc(car?.name||'')}">
+    <label class="f">Modelo *</label><input class="in" id="cModel" maxlength="60" placeholder="Ej. Ford Mustang Boss 302" value="${esc(car?.model||car?.name||'')}">
     <div class="row"><div><label class="f">Fecha de compra</label><input class="in" id="cDate" type="date" value="${esc(car?.date||today)}"></div>
     <div><label class="f">Costo (MXN)</label><input class="in" id="cCost" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0.00" value="${esc(car?.cost??'')}"></div></div>
     <div class="sec">Datos de la pieza</div>
-    <label class="f">Modelo / casting</label><input class="in" id="cModel" maxlength="60" placeholder="Ej. Ford Mustang Boss 302" value="${esc(car?.model||'')}">
     <div class="row"><div><label class="f">Serie</label><input class="in" id="cSeries" maxlength="50" placeholder="Ej. HW Muscle Mania" value="${esc(car?.series||'')}"></div>
     <div style="flex:0 0 32%"><label class="f">Año</label><input class="in" id="cYear" type="number" inputmode="numeric" min="1968" max="2100" placeholder="2026" value="${esc(car?.year||'')}"></div></div>
     <label class="f">Tipo de pieza</label><div class="chips" id="cTags">${Object.entries(TAGS).map(([k,t])=>`<button class="chip" data-t="${k}">${esc(t.l)}</button>`).join('')}</div>
@@ -814,9 +815,9 @@ async function openCarForm(car){
     <div class="err" id="cErr"></div>
     <button class="btn pr block" id="cSave">${editing?'Guardar cambios':'Guardar en mi garage'}</button>`);
   let tags = new Set(car?.tags || []), tagsTouched = !!(car?.tags && car.tags.length), cond = car?.cond || 'blister';
-  const paintTags = () => { [...$('#cTags').children].forEach(b=>b.classList.toggle('on', tags.has(b.dataset.t))); [...$('#cCond').children].forEach(b=>b.classList.toggle('on', b.dataset.c===cond)); const v = valuate({name:$('#cName').value, model:$('#cModel').value, series:$('#cSeries').value, tags:[...tags], cond}); $('#cDetect').innerHTML = `${rarBadge(v.r)} Valor aproximado: <b>${money(v.min)} – ${money(v.max)}</b>`; };
-  const autoDetect = () => { if(!tagsTouched){ tags = new Set(detectTags([$('#cName').value,$('#cModel').value,$('#cSeries').value].join(' '))); } paintTags(); };
-  ['cName','cModel','cSeries'].forEach(i => $('#'+i).addEventListener('input', autoDetect));
+  const paintTags = () => { [...$('#cTags').children].forEach(b=>b.classList.toggle('on', tags.has(b.dataset.t))); [...$('#cCond').children].forEach(b=>b.classList.toggle('on', b.dataset.c===cond)); const v = valuate({name:'', model:$('#cModel').value, series:$('#cSeries').value, tags:[...tags], cond}); $('#cDetect').innerHTML = `${rarBadge(v.r)} Valor aproximado: <b>${money(v.min)} – ${money(v.max)}</b>`; };
+  const autoDetect = () => { if(!tagsTouched){ tags = new Set(detectTags([$('#cModel').value,$('#cSeries').value].join(' '))); } paintTags(); };
+  ['cModel','cSeries'].forEach(i => $('#'+i).addEventListener('input', autoDetect));
   $('#cTags').onclick = e => { const b=e.target.closest('[data-t]'); if(!b) return; tagsTouched = true; tags.has(b.dataset.t) ? tags.delete(b.dataset.t) : tags.add(b.dataset.t); paintTags(); };
   $('#cCond').onclick = e => { const b=e.target.closest('[data-c]'); if(!b) return; cond=b.dataset.c; paintTags(); };
   autoDetect();
@@ -845,21 +846,21 @@ async function openCarForm(car){
   });
   $('#uplBox').addEventListener('click', e => { const b=e.target.closest('[data-rm]'); if(!b) return; e.preventDefault(); const k=b.dataset.rm; if(k==='cover') cover=null; else imgs.splice(+k,1); paint(); });
   $('#cSave').onclick = async () => {
-    const name = $('#cName').value.trim(), date=$('#cDate').value, costRaw=$('#cCost').value;
+    const name = $('#cModel').value.trim(), date=$('#cDate').value, costRaw=$('#cCost').value;
     if(!cover) return $('#cErr').textContent='Agrega la imagen de portada.';
-    if(!name) return $('#cErr').textContent='Escribe el nombre del auto.';
+    if(!name) return $('#cErr').textContent='Escribe el modelo del auto.';
     $('#cSave').disabled = true; busy(true);
     try{
       const thumb = shrink(await dataToImg(cover), 360, .7);
       const cost = costRaw==='' ? null : Math.round(parseFloat(costRaw)*100)/100;
       const vr = $('#cValue').value, value = vr==='' ? null : Math.round(parseFloat(vr)*100)/100;
-      const extra = {model:$('#cModel').value.trim(), series:$('#cSeries').value.trim(), year:$('#cYear').value, tags:[...tags], cond, value};
+      const extra = {model:$('#cModel').value.trim(), series:$('#cSeries').value.trim(), year:$('#cYear').value, tags:[...tags], cond};
       if(editing){
-        await DB.batch([{op:'update', col:'cars', id:car.id, data:{name, date, cost, thumb, ...extra, updatedAt:Date.now()}}, {op:'set', col:'carImgs', id:car.id, data:{cover, images:imgs}}]);
+        await DB.batch([{op:'update', col:'cars', id:car.id, data:{name, date, thumb, ...extra, cost:null, value:null, updatedAt:Date.now()}}, {op:'set', col:'carPriv', id:privId(car.id), data:{owner:S.uid, carId:car.id, cost, value}}, {op:'set', col:'carImgs', id:car.id, data:{cover, images:imgs}}]);
         toast('✅ Auto actualizado');
       } else {
         const id = DB.newId('cars');
-        await DB.batch([{op:'set', col:'cars', id, data:{owner:S.uid, name, date, cost, thumb, ...extra, likes:[], sale:null, share:(S.me?.shareOn && S.me.shareToken) || null, pub:!!(S.me?.shareOn && S.me.shareToken), createdAt:Date.now()}}, {op:'set', col:'carImgs', id, data:{cover, images:imgs}}]);
+        await DB.batch([{op:'set', col:'cars', id, data:{owner:S.uid, name, date, thumb, ...extra, likes:[], sale:null, share:(S.me?.shareOn && S.me.shareToken) || null, pub:!!(S.me?.shareOn && S.me.shareToken), createdAt:Date.now()}}, {op:'set', col:'carImgs', id, data:{cover, images:imgs}}, {op:'set', col:'carPriv', id:privId(id), data:{owner:S.uid, carId:id, cost, value}}]);
         toast('🏁 ¡Auto guardado en tu garage!');
       }
       closeModal();
@@ -885,8 +886,8 @@ async function openCar(id, onClose){
       <div><small>Fecha de compra</small><b>${fdate(car.date)}</b></div>
       ${isOwner ? `<div><small>Costo</small><b>${money(car.cost)}</b></div>` : `<div><small>Me gusta</small><b id="dLikes">♥ ${(car.likes||[]).length}</b></div>`}
       ${isOwner ? `<div><small>Me gusta</small><b>♥ ${(car.likes||[]).length}</b></div><div><small>Estado</small><b>${sale?'En venta':'En colección'}</b></div>` : ''}
-      ${car.model ? `<div><small>Modelo</small><b>${esc(car.model)}</b></div>` : ''}${car.series ? `<div><small>Serie${car.year?' · año':''}</small><b>${esc(car.series)}${car.year?' · '+esc(car.year):''}</b></div>` : ''}
-      ${(()=>{ const v=valuate(car); return `<div style="grid-column:1/-1"><small>Rareza y valor ${v.own?'(valor del dueño)':'aproximado'}</small><b>${rarBadge(v.r)} ${v.own?money(v.mid):money(v.min)+' – '+money(v.max)}</b></div>`; })()}
+      ${car.series ? `<div><small>Serie${car.year?' · año':''}</small><b>${esc(car.series)}${car.year?' · '+esc(car.year):''}</b></div>` : ''}
+      ${(()=>{ const v=valuate(car); return isOwner ? `<div style="grid-column:1/-1"><small>Rareza y valor ${v.own?'(tu valor)':'aproximado'} · sólo tú lo ves</small><b>${rarBadge(v.r)} ${v.own?money(v.mid):money(v.min)+' – '+money(v.max)}</b></div>` : `<div style="grid-column:1/-1"><small>Rareza</small><b>${rarBadge(v.r)}</b></div>`; })()}
     </div>
     ${sale ? `<div class="saleinfo">🟢 ${sale.mode==='fixed' ? `En venta · precio fijo <b>${money(sale.price)}</b>` : `En venta · acepta ofertas${sale.price?` (sugerido ${money(sale.price)})`:''}`}</div>` : ''}
     <div class="acts">${S.pub ? `<div class="note" style="text-align:center">👀 Vista pública de sólo lectura. Crea tu propio garage para dar me gusta, pedir cambios o comprar.</div>` : isOwner ? `
@@ -915,7 +916,7 @@ async function openCar(id, onClose){
       busy(true);
       try{
         const pend = S.reqIn.filter(r=>r.carId===car.id && r.status==='pending').map(r=>({op:'update',col:'requests',id:r.id,data:{status:'rejected', note:'El auto fue retirado', decidedAt:Date.now()}}));
-        await DB.batch([...pend, {op:'delete',col:'carImgs',id:car.id}, {op:'delete',col:'cars',id:car.id}]);
+        await DB.batch([...pend, {op:'delete',col:'carPriv',id:privId(car.id)}, {op:'delete',col:'carImgs',id:car.id}, {op:'delete',col:'cars',id:car.id}]);
         toast('🗑 Auto eliminado');
       }catch(x){ toast('⚠️ '+x.message); }
       busy(false);
@@ -986,8 +987,8 @@ async function decide(req, accept){
       } else {
         const now = Date.now();
         const ops = [{op:'update', col:'requests', id:req.id, data:{status:'accepted', decidedAt:now}},
-                     {op:'update', col:'cars', id:req.carId, data:{owner:req.from, sale:null, share:null, pub:false, lastDeal:req.id, acquiredAt:now, date:localDate(), cost: req.type==='trade' ? null : req.amount}}];
-        if(req.type==='trade') ops.push({op:'update', col:'cars', id:req.offerCarId, data:{owner:S.uid, sale:null, share:null, pub:false, lastDeal:req.id, acquiredAt:now, date:localDate(), cost:null}});
+                     {op:'update', col:'cars', id:req.carId, data:{owner:req.from, sale:null, share:null, pub:false, lastDeal:req.id, acquiredAt:now, date:localDate()}}, {op:'delete', col:'carPriv', id:privId(req.carId)}];
+        if(req.type==='trade') ops.push({op:'update', col:'cars', id:req.offerCarId, data:{owner:S.uid, sale:null, share:null, pub:false, lastDeal:req.id, acquiredAt:now, date:localDate()}}, {op:'set', col:'carPriv', id:privId(req.offerCarId), data:{owner:S.uid, carId:req.offerCarId, cost:null, value:null}});
         S.reqIn.filter(r => r.id!==req.id && r.status==='pending' && r.carId===req.carId)
           .forEach(r => ops.push({op:'update', col:'requests', id:r.id, data:{status:'rejected', note:'La pieza ya fue intercambiada o vendida', decidedAt:now}}));
         await DB.batch(ops);
@@ -1158,10 +1159,40 @@ async function visitGarage(uid){
   if(!user) return toast('No se pudo abrir ese garage');
   S.view = {uid, user, cars:[]}; S.pick = null;
   closeAllPages(); renderGarage(); scrollTo({top:0});
-  S.visitUnsub.push(DB.watch('cars','owner',uid, list => { if(S.view && S.view.uid===uid){ S.view.cars = list.sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)); renderGarage(); } }));
+  S.visitUnsub.push(DB.watch('cars','owner',uid, list => { if(S.view && S.view.uid===uid){ S.view.cars = list.map(asModel).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)); renderGarage(); } }));
   S.visitUnsub.push(DB.watchDoc('users', uid, u => { if(u && S.view && S.view.uid===uid){ S.view.user=u; renderGarage(); } }));
 }
 function leaveVisit(){ stopVisit(); S.view=null; S.pick=null; renderGarage(); }
+
+/* ---------- DATOS PRIVADOS (costo y valor sólo los ve el dueño) ---------- */
+const privId = carId => carId + '_' + S.uid;
+function mergeCars(){
+  S.cars = S.rawCars.map(c => { const p = S.privs[c.id]; return {...asModel(c), cost: p ? p.cost : (c.cost ?? null), value: p ? p.value : (c.value ?? null)}; });
+  renderGarage(); if(S.page==='bodega') renderBodega(); if(S.page==='business') renderBusiness();
+}
+let privSyncing = false;
+async function syncPriv(){
+  if(privSyncing || !S.uid || !S.privLoaded) return;
+  privSyncing = true;
+  try{
+    const ops = [];
+    for(const c of S.rawCars){
+      const p = S.privs[c.id];
+      // 1) migrar autos antiguos que guardaban costo/valor en el documento público
+      if(c.cost != null || c.value != null){
+        ops.push({op:'set', col:'carPriv', id:privId(c.id), data:{owner:S.uid, carId:c.id, cost: p?.cost ?? c.cost ?? null, value: p?.value ?? c.value ?? null}});
+        ops.push({op:'update', col:'cars', id:c.id, data:{cost:null, value:null}});
+      }
+      // 2) auto recibido por compra u oferta: su costo es lo que pagaste
+      else if(!p && c.lastDeal && c.owner===S.uid){
+        const r = S.reqOut.find(x=>x.id===c.lastDeal);
+        if(r && r.status==='accepted' && r.type!=='trade') ops.push({op:'set', col:'carPriv', id:privId(c.id), data:{owner:S.uid, carId:c.id, cost:r.amount ?? null, value:null}});
+      }
+    }
+    if(ops.length) for(let i=0;i<ops.length;i+=400) await DB.batch(ops.slice(i,i+400));
+  }catch(e){ console.warn('priv sync', e); }
+  privSyncing = false;
+}
 
 /* ---------- COMPARTIR PÚBLICO ---------- */
 function shareURL(tok){ return location.origin + location.pathname + '?ver=' + encodeURIComponent(tok); }
@@ -1211,7 +1242,7 @@ async function startPublic(tok){
   S.pub.user = prof;
   if(prof.theme){ const keep = {...THEME}; THEME = {...DEFAULT_THEME, ...prof.theme}; applyTheme(); localStorage.setItem('gjmz_theme', JSON.stringify(keep)); }
   renderPublic();
-  DB.watchQ('cars', [['share',tok],['pub',true]], (list, err) => { if(err){ S.pub.missing = true; } else { S.pub.cars = (list||[]).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)); } renderPublic(); });
+  DB.watchQ('cars', [['share',tok],['pub',true]], (list, err) => { if(err){ S.pub.missing = true; } else { S.pub.cars = (list||[]).map(asModel).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)); } renderPublic(); });
 }
 function renderPublic(){
   const P = S.pub, grid = $('#grid'), own = location.origin + location.pathname;
@@ -1249,7 +1280,7 @@ function renderBodega(){
     <div style="height:10px"></div>
     ${sorted.length ? sorted.map(({c,v})=>`<div class="bitem" data-id="${esc(c.id)}"><img src="${c.thumb}" alt=""><div class="grow">
       <b class="n">${esc(c.name)}</b><div>${rarBadge(v.r).replace('class="rar','style="margin-left:0" class="rar')}</div>
-      <div class="note">${esc([c.model, c.series, c.year].filter(Boolean).join(' · ') || 'Agrega modelo y serie para afinar el cálculo')}</div>
+      <div class="note">${esc([c.series, c.year].filter(Boolean).join(' · ') || 'Agrega serie y año para afinar el cálculo')}</div>
       <div class="nums"><span>Costo <b>${money(c.cost)}</b></span><span>${v.own?'Tu valor':'Aprox.'} <b>${v.own?money(v.mid):money(v.min)+'–'+money(v.max)}</b></span></div>
       <div class="links"><a href="${ebayURL(c)}" target="_blank" rel="noopener">eBay vendidos</a><a href="${mlURL(c)}" target="_blank" rel="noopener">Mercado Libre</a><a href="${gURL(c)}" target="_blank" rel="noopener">Google</a><button data-val>✏️ Mi valor</button></div>
     </div></div>`).join('') : '<div class="note" style="text-align:center;padding:20px">Agrega autos a tu garage para ver su valor.</div>'}
@@ -1263,7 +1294,7 @@ function renderBodega(){
       <p class="note">Escribe en cuánto crees que se vende, según lo que viste en línea. Déjalo vacío para volver al aproximado automático.</p>
       <input class="in" id="mvIn" type="number" inputmode="decimal" min="0" step="0.01" value="${esc(c.value??'')}" placeholder="$0.00">
       <button class="btn pr block" id="mvOk" style="margin-top:12px">Guardar</button>`);
-    $('#mvOk').onclick = async () => { const v=$('#mvIn').value; busy(true); try{ await DB.update('cars', c.id, {value: v==='' ? null : Math.round(parseFloat(v)*100)/100}); closeModal(); toast('✅ Valor guardado'); }catch(x){ toast('⚠️ '+x.message); } busy(false); };
+    $('#mvOk').onclick = async () => { const v=$('#mvIn').value; busy(true); try{ await DB.set('carPriv', privId(c.id), {owner:S.uid, carId:c.id, cost:c.cost ?? null, value: v==='' ? null : Math.round(parseFloat(v)*100)/100}); closeModal(); toast('✅ Valor guardado'); }catch(x){ toast('⚠️ '+x.message); } busy(false); };
   });
 }
 
