@@ -265,6 +265,18 @@ input[type=range]{width:100%;accent-color:var(--ac)}
 .switch input:checked{background:var(--sale)}
 .switch input:checked::after{left:25px}
 .linkbox{margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--bg);font-size:.78em;word-break:break-all;color:var(--ac);font-family:Orbitron,monospace}
+.gal img{cursor:zoom-in}
+.gph{flex:none;width:100%;aspect-ratio:4/3;border-radius:14px;background:var(--bg);display:flex;align-items:center;justify-content:center;scroll-snap-align:center}
+.gph .spin{width:30px;height:30px;border-width:3px}
+#viewer{position:fixed;inset:0;z-index:140;background:#000;display:none;flex-direction:column}
+#viewer.on{display:flex}
+.vw-top{position:absolute;top:0;left:0;right:0;z-index:2;display:flex;align-items:center;justify-content:space-between;padding:calc(10px + var(--sat)) 14px 10px;background:linear-gradient(#000c,#0000);color:#fff;font-weight:700}
+.vw-top .x{background:#ffffff26;color:#fff}
+.vw-track{flex:1;display:flex;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}
+.vw-track::-webkit-scrollbar{display:none}
+.vw-slide{flex:none;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;scroll-snap-align:center;touch-action:pan-x}
+.vw-slide img{max-width:100%;max-height:100%;object-fit:contain;transform-origin:center;will-change:transform;-webkit-user-drag:none}
+.vw-hint{position:absolute;bottom:calc(14px + var(--sab));left:0;right:0;text-align:center;color:#fff9;font-size:.75em;pointer-events:none}
 #toast{position:fixed;left:50%;top:calc(14px + var(--sat));transform:translate(-50%,calc(-100% - 30px - var(--sat)));opacity:0;z-index:120;background:var(--sf2);color:var(--tx);padding:12px 16px;border-radius:14px;box-shadow:0 10px 30px #000a;border:1px solid color-mix(in srgb,var(--ac) 45%,transparent);max-width:92vw;font-size:.9em;transition:transform .3s,opacity .3s}
 #toast.on{transform:translate(-50%,0);opacity:1}
 .galmsg{text-align:center;font-size:.78em;color:var(--mu);min-height:1.2em}
@@ -511,7 +523,7 @@ async function makeFirebase(){
     where: async (c,f,v) => map(await fs.collection(c).where(f,'==',v).get()),
     watchQ: (c,conds,cb) => { let q=fs.collection(c); conds.forEach(([f,v])=>q=q.where(f,'==',v)); return q.onSnapshot(s=>cb(map(s)), e=>{console.warn(c,e); cb(null, e);}); },
     watch: (c,f,v,cb) => fs.collection(c).where(f,'==',v).onSnapshot(s=>cb(map(s)), e=>console.warn(c,e)),
-    watchDoc: (c,id,cb) => fs.collection(c).doc(id).onSnapshot(s=>cb(s.exists?{...s.data(),id:s.id}:null), e=>console.warn(c,e)),
+    watchDoc: (c,id,cb,err) => fs.collection(c).doc(id).onSnapshot(s=>cb(s.exists?{...s.data(),id:s.id}:null), e=>{ console.warn(c,e); err && err(e); }),
     batch: async ops => { const b=fs.batch(); ops.forEach(o=>{ const r=fs.collection(o.col).doc(o.id); if(o.op==='set') b.set(r,o.data); else if(o.op==='delete') b.delete(r); else b.update(r,o.data); }); await b.commit(); },
     like: (c,id,uid,add) => fs.collection(c).doc(id).update({likes: add ? FV.arrayUnion(uid) : FV.arrayRemove(uid)})
   };
@@ -781,36 +793,125 @@ $('#grid').addEventListener('click', e => {
 /* =====================================================================
    FOTOS: cada foto en su propio documento (carga rápida y confiable)
    ===================================================================== */
-const picCache = {};
+/* Caché persistente en el teléfono: una foto ya vista no se vuelve a descargar */
+const PicStore = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise(res => { try{ const r = indexedDB.open('gjmz_pics', 1); r.onupgradeneeded = () => r.result.createObjectStore('p'); r.onsuccess = () => res(r.result); r.onerror = () => res(null); }catch(e){ res(null); } }));
+  const tx = (mode, fn) => open().then(db => db ? new Promise(res => { try{ const t = db.transaction('p', mode), st = t.objectStore('p'); const r = fn(st); t.oncomplete = () => res(r && r.result); t.onerror = () => res(null); }catch(e){ res(null); } }) : null);
+  return { get: k => tx('readonly', st => st.get(k)), put: (k, v) => tx('readwrite', st => st.put(v, k)) };
+})();
+const picMem = {};
+const picVer = car => car.picsAt || car.updatedAt || car.createdAt || 0;
+const picKey = (car, i) => `${car.id}:${picVer(car)}:${i}`;
 const sleep = ms => new Promise(r=>setTimeout(r,ms));
-function withTimeout(p, ms){ return Promise.race([p, new Promise((_,rej)=>setTimeout(()=>rej(new Error('tiempo agotado')), ms))]); }
-async function getRetry(col, id, tries = 4){
-  let last;
-  for(let a=0; a<tries; a++){
-    try{ return await withTimeout(DB.get(col, id), 9000 + a*6000); }
-    catch(e){ last = e; await sleep(700*(a+1)); }
-  }
-  throw last || new Error('No se pudo cargar');
-}
-// Devuelve las fotos completas [portada, ...extras]; onPic(i, src) avisa conforme llegan.
-async function loadPics(car, onPic){
-  const key = car.id + ':' + (car.picsAt || car.updatedAt || car.createdAt || 0);
-  if(picCache[key]){ picCache[key].forEach((s,i)=>onPic&&onPic(i,s)); return picCache[key]; }
-  let list;
+async function cachedPic(car, i){ const k = picKey(car,i); if(picMem[k]) return picMem[k]; const v = await PicStore.get(k); if(v) picMem[k] = v; return v || null; }
+function rememberPic(car, i, src){ const k = picKey(car,i); if(picMem[k] === src) return; picMem[k] = src; PicStore.put(k, src); }
+
+/* Escucha las fotos de un auto en tiempo real: llegan solas aunque la red esté lenta (sin reabrir).
+   onPic(i, src) por cada foto; onAll(list) cuando están todas. Devuelve función para dejar de escuchar. */
+function watchPics(car, onPic, onAll, onErr){
+  const subs = []; let closed = false;
+  const done = list => { if(!closed && onAll) onAll(list); };
   if(car.nPics){
-    list = new Array(car.nPics).fill(null);
-    let failed = 0;
-    await Promise.all(list.map((_,i) => getRetry('carPics', car.id+'_'+i).then(d => { list[i] = d ? d.src : null; if(d && onPic) onPic(i, d.src); }).catch(()=>{ failed++; })));
-    if(failed) throw new Error(`No se pudieron cargar ${failed} foto(s)`);
-    list = list.filter(Boolean);
+    const n = car.nPics, got = new Array(n).fill(null);
+    const check = () => { if(got.every(Boolean)) done(got.slice()); };
+    for(let i=0;i<n;i++){
+      cachedPic(car, i).then(v => {
+        if(closed) return;
+        if(v){ got[i] = v; onPic && onPic(i, v); check(); return; }
+        subs.push(DB.watchDoc('carPics', car.id+'_'+i, d => {
+          if(closed || !d || !d.src) return;
+          got[i] = d.src; rememberPic(car, i, d.src); onPic && onPic(i, d.src); check();
+        }, e => onErr && onErr(e)));
+      });
+    }
   } else {
-    const im = await getRetry('carImgs', car.id);
-    list = im ? [im.cover, ...(im.images||[])].filter(Boolean) : [];
-    list.forEach((s,i)=>onPic&&onPic(i,s));
+    cachedPic(car, 'legacy').then(v => {
+      if(closed) return;
+      const use = list => { list.forEach((s,i)=>onPic && onPic(i,s)); done(list); };
+      if(v){ try{ use(JSON.parse(v)); return; }catch(e){} }
+      subs.push(DB.watchDoc('carImgs', car.id, d => {
+        if(closed || !d) return;
+        const list = [d.cover, ...(d.images||[])].filter(Boolean);
+        rememberPic(car, 'legacy', JSON.stringify(list)); use(list);
+      }, e => onErr && onErr(e)));
+    });
   }
-  picCache[key] = list;
-  return list;
+  return () => { closed = true; subs.forEach(f => { try{ f(); }catch(e){} }); };
 }
+// Promesa con todas las fotos (para editar). Espera hasta 45 s.
+function loadPics(car){
+  return new Promise((res, rej) => {
+    let stop = null;
+    const t = setTimeout(() => { stop && stop(); rej(new Error('tiempo agotado')); }, 45000);
+    stop = watchPics(car, null, list => { clearTimeout(t); setTimeout(()=>stop && stop(), 0); res(list); }, () => {});
+  });
+}
+/* Descarga en segundo plano las fotos del garage que estás viendo, para que al abrir una cortina ya estén listas */
+const prefetchQ = []; let prefetchRunning = 0; const prefetched = new Set();
+function prefetchCars(cars){
+  cars.forEach(c => { const n = c.nPics || 0; for(let i=0;i<n;i++){ const k = picKey(c,i); if(!prefetched.has(k)){ prefetched.add(k); prefetchQ.push([c,i]); } } if(!n){ const k = picKey(c,'legacy'); if(!prefetched.has(k)){ prefetched.add(k); prefetchQ.push([c,'legacy']); } } });
+  pumpPrefetch();
+}
+function pumpPrefetch(){
+  while(prefetchRunning < 3 && prefetchQ.length){
+    const [c,i] = prefetchQ.shift(); prefetchRunning++;
+    (async () => {
+      try{
+        if(await cachedPic(c,i)) return;
+        if(i === 'legacy'){ const d = await DB.get('carImgs', c.id); if(d) rememberPic(c,'legacy', JSON.stringify([d.cover, ...(d.images||[])].filter(Boolean))); }
+        else { const d = await DB.get('carPics', c.id+'_'+i); if(d && d.src) rememberPic(c, i, d.src); }
+      }catch(e){ prefetched.delete(picKey(c,i)); }
+      finally{ prefetchRunning--; setTimeout(pumpPrefetch, 60); }
+    })();
+  }
+}
+
+/* Visor a pantalla completa con zoom (pellizcar, doble toque, deslizar entre fotos) */
+function openViewer(srcs, start){
+  let v = $('#viewer');
+  if(!v){ v = document.createElement('div'); v.id = 'viewer'; document.body.appendChild(v); }
+  v.innerHTML = `<div class="vw-top"><span id="vwCount"></span><button class="x" id="vwClose" aria-label="Cerrar">✕</button></div>
+    <div class="vw-track" id="vwTrack">${srcs.map((s,i)=>`<div class="vw-slide"><img data-i="${i}" src="${s}" alt="" draggable="false"></div>`).join('')}</div>
+    <div class="vw-hint">Pellizca o toca dos veces para hacer zoom</div>`;
+  v.classList.add('on');
+  if(!v._g){ v._g = 1; ['gesturestart','gesturechange'].forEach(ev => v.addEventListener(ev, e => e.preventDefault())); }
+  const track = $('#vwTrack'), count = $('#vwCount');
+  const W = () => track.clientWidth;
+  requestAnimationFrame(() => { track.scrollLeft = start * W(); upd(); });
+  const upd = () => { const i = Math.round(track.scrollLeft / Math.max(1,W())); count.textContent = srcs.length > 1 ? `${i+1} / ${srcs.length}` : ''; };
+  track.onscroll = upd;
+  const close = () => { v.classList.remove('on'); v.innerHTML = ''; };
+  $('#vwClose').onclick = close;
+  track.querySelectorAll('.vw-slide').forEach(slide => {
+    const img = slide.querySelector('img');
+    let sc = 1, tx = 0, ty = 0, p0 = null, lastTap = 0, moved = false;
+    const clamp = () => { const r = slide.getBoundingClientRect(); const mx = (sc-1)*r.width/2, my = (sc-1)*r.height/2; tx = Math.max(-mx, Math.min(mx, tx)); ty = Math.max(-my, Math.min(my, ty)); };
+    const apply = (anim) => { img.style.transition = anim ? 'transform .25s' : 'none'; img.style.transform = `translate(${tx}px,${ty}px) scale(${sc})`; track.style.overflowX = sc > 1.01 ? 'hidden' : 'auto'; };
+    const zoomAt = (ns, cx, cy) => { const r = slide.getBoundingClientRect(); const ox = cx - r.left - r.width/2, oy = cy - r.top - r.height/2; tx = ox - (ox - tx) * ns / sc; ty = oy - (oy - ty) * ns / sc; sc = ns; if(sc <= 1.01){ sc = 1; tx = ty = 0; } clamp(); };
+    slide.addEventListener('touchstart', e => {
+      moved = false;
+      if(e.touches.length === 2){ const [a,b] = e.touches; p0 = {d: Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY), s: sc, cx:(a.clientX+b.clientX)/2, cy:(a.clientY+b.clientY)/2, tx, ty}; }
+      else if(e.touches.length === 1 && sc > 1){ p0 = {x: e.touches[0].clientX, y: e.touches[0].clientY, tx, ty, pan:true}; }
+    }, {passive:true});
+    slide.addEventListener('touchmove', e => {
+      if(!p0) return;
+      if(e.touches.length === 2 && p0.d){ e.preventDefault(); moved = true; const [a,b] = e.touches; const d = Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY); const ns = Math.max(1, Math.min(5, p0.s * d / p0.d)); sc = p0.s; tx = p0.tx; ty = p0.ty; zoomAt(ns, p0.cx, p0.cy); apply(false); }
+      else if(e.touches.length === 1 && p0.pan){ e.preventDefault(); moved = true; tx = p0.tx + e.touches[0].clientX - p0.x; ty = p0.ty + e.touches[0].clientY - p0.y; clamp(); apply(false); }
+    }, {passive:false});
+    slide.addEventListener('touchend', e => {
+      if(e.touches.length === 0){
+        p0 = null;
+        if(!moved){ const now = Date.now(); if(now - lastTap < 300){ const t = e.changedTouches[0]; zoomAt(sc > 1.01 ? 1 : 2.6, t.clientX, t.clientY); apply(true); lastTap = 0; } else lastTap = now; }
+        if(sc <= 1.01){ sc = 1; tx = ty = 0; apply(true); }
+      }
+    });
+    slide.addEventListener('dblclick', e => { zoomAt(sc > 1.01 ? 1 : 2.6, e.clientX, e.clientY); apply(true); });
+    slide.addEventListener('wheel', e => { e.preventDefault(); zoomAt(Math.max(1, Math.min(5, sc * (e.deltaY < 0 ? 1.15 : 0.87))), e.clientX, e.clientY); apply(false); }, {passive:false});
+  });
+  return { update(i, src){ const im = v.querySelector(`img[data-i="${i}"]`); if(im) im.src = src; } };
+}
+
 // Operaciones para guardar fotos nuevas y limpiar las anteriores
 function picOps(carId, pics, oldCar){
   const ops = pics.map((src,i)=>({op:'set', col:'carPics', id:carId+'_'+i, data:{carId, i, src}}));
@@ -825,7 +926,8 @@ function picOps(carId, pics, oldCar){
    ===================================================================== */
 let modalOnClose = null;
 function openModal(html, onClose){ $('#sheet').innerHTML = `<div class="grab"></div>` + html; $('#modal').classList.add('on'); $('#sheet').scrollTop=0; modalOnClose = onClose || null; }
-function closeModal(){ $('#modal').classList.remove('on'); const f=modalOnClose; modalOnClose=null; if(f) f(); }
+let modalCleanup = [];
+function closeModal(){ $('#modal').classList.remove('on'); const f=modalOnClose; modalOnClose=null; if(f) f(); modalCleanup.forEach(g=>{try{g()}catch(e){}}); modalCleanup=[]; }
 $('#modal').addEventListener('click', e => { if(e.target.id==='modal' || e.target.closest('[data-close]')) closeModal(); });
 function confirmBox(title, text, okLabel='Confirmar', cls='pr'){
   return new Promise(res => {
@@ -884,10 +986,10 @@ async function openCarForm(car){
     const inp = e.target.closest('input[type=file]'); if(!inp || !inp.files.length) return;
     const k = inp.dataset.up; busy(true);
     try{
-      if(k==='cover'){ cover = shrink(await loadImg(inp.files[0]), 900, .72); }
+      if(k==='cover'){ cover = shrink(await loadImg(inp.files[0]), 1400, .74); }
       else {
         let idx = +k;
-        for(const f of inp.files){ if(idx >= MAX_IMGS) break; imgs[idx] = shrink(await loadImg(f), 900, .7); idx++; }
+        for(const f of inp.files){ if(idx >= MAX_IMGS) break; imgs[idx] = shrink(await loadImg(f), 1400, .72); idx++; }
         imgs = imgs.filter(Boolean);
       }
     }catch(x){ toast('⚠️ '+x.message); }
@@ -948,22 +1050,28 @@ async function openCar(id, onClose){
       ${sale && sale.mode==='fixed' ? `<button class="btn ok" id="dBuy">🛒 Comprar por ${money(sale.price)}</button>` : ''}
       ${sale && sale.mode==='offer' ? `<div class="row"><input class="in" id="dAmt" type="number" inputmode="decimal" min="1" placeholder="Tu oferta $"><button class="btn ok" id="dOffer" style="flex:none">Ofrecer</button></div>` : ''}`}`}
     </div>`, onClose);
-  const showGallery = () => {
-    const gal = $('#gal'); if(!gal) return;
-    const n = car.nPics || 0;
-    if(n){ gal.innerHTML = Array.from({length:n},(_,i)=>`<img data-i="${i}" src="${i===0?car.thumb:'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='}" alt="">`).join(''); }
-    const dots = $('#dots'); dots.innerHTML = n>1 ? Array.from({length:n},(_,i)=>`<i class="${i?'':'on'}"></i>`).join('') : '';
-    gal.onscroll = () => { const i=Math.round(gal.scrollLeft/gal.clientWidth); [...dots.children].forEach((d,k)=>d.classList.toggle('on',k===i)); };
-    const msg = $('#galMsg'); msg.innerHTML = 'Cargando fotos…';
-    loadPics(car, (i, src) => { const im = gal.querySelector(`img[data-i="${i}"]`); if(im) im.src = src; })
-      .then(list => {
-        if(!$('#gal')) return;
-        if(!n){ gal.innerHTML = list.map(s=>`<img src="${s}" alt="">`).join(''); dots.innerHTML = list.length>1 ? list.map((_,i)=>`<i class="${i?'':'on'}"></i>`).join('') : ''; }
-        msg.innerHTML = '';
-      })
-      .catch(() => { if(!$('#galMsg')) return; msg.innerHTML = `No se pudieron cargar todas las fotos. <button id="galRetry">Reintentar</button>`; $('#galRetry').onclick = showGallery; });
+  const gal = $('#gal'), dots = $('#dots'), msg = $('#galMsg');
+  const n0 = car.nPics || 1;
+  const srcs = Array.from({length:n0}, (_,i)=> i===0 ? car.thumb : '');
+  let viewer = null;
+  const paintGal = () => {
+    gal.innerHTML = srcs.map((s,i)=> s ? `<img data-i="${i}" src="${s}" alt="">` : `<div class="gph" data-i="${i}"><span class="spin"></span></div>`).join('');
+    dots.innerHTML = srcs.length>1 ? srcs.map((_,i)=>`<i class="${i?'':'on'}"></i>`).join('') : '';
   };
-  showGallery();
+  paintGal();
+  gal.onscroll = () => { const i=Math.round(gal.scrollLeft/gal.clientWidth); [...dots.children].forEach((d,k)=>d.classList.toggle('on',k===i)); };
+  gal.onclick = e => { const el = e.target.closest('[data-i]'); if(!el) return; const i = +el.dataset.i; viewer = openViewer(srcs.map(s=>s||car.thumb), i); };
+  msg.textContent = 'Cargando fotos…';
+  const stopPics = watchPics(car, (i, src) => {
+    if(i >= srcs.length){ srcs.length = i+1; srcs[i] = src; paintGal(); }
+    else { srcs[i] = src; const el = gal.querySelector(`[data-i="${i}"]`); if(el){ if(el.tagName==='IMG') el.src = src; else el.outerHTML = `<img data-i="${i}" src="${src}" alt="">`; } }
+    viewer && viewer.update(i, src);
+  }, list => {
+    if(!$('#gal')) return;
+    if(list.length !== srcs.length){ srcs.length = 0; list.forEach(x=>srcs.push(x)); paintGal(); }
+    msg.textContent = srcs.length > 1 ? 'Toca una foto para verla en grande' : 'Toca la foto para verla en grande';
+  }, () => { if($('#galMsg')) msg.textContent = 'Conexión lenta: las fotos aparecerán solas en cuanto lleguen.'; });
+  modalCleanup.push(stopPics);
   if(S.pub){ /* sólo lectura */ }
   else if(isOwner){
     $('#dEdit').onclick = () => { modalOnClose=null; closeModal(); onClose&&onClose(); openCarForm(car); };
@@ -1217,7 +1325,7 @@ async function visitGarage(uid){
   if(!user) return toast('No se pudo abrir ese garage');
   S.view = {uid, user, cars:[]}; S.pick = null;
   closeAllPages(); renderGarage(); scrollTo({top:0});
-  S.visitUnsub.push(DB.watch('cars','owner',uid, list => { if(S.view && S.view.uid===uid){ S.view.cars = list.map(asModel).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)); renderGarage(); } }));
+  S.visitUnsub.push(DB.watch('cars','owner',uid, list => { if(S.view && S.view.uid===uid){ S.view.cars = list.map(asModel).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)); renderGarage(); prefetchCars(S.view.cars); } }));
   S.visitUnsub.push(DB.watchDoc('users', uid, u => { if(u && S.view && S.view.uid===uid){ S.view.user=u; renderGarage(); } }));
 }
 function leaveVisit(){ stopVisit(); S.view=null; S.pick=null; renderGarage(); }
@@ -1227,6 +1335,7 @@ const privId = carId => carId + '_' + S.uid;
 function mergeCars(){
   S.cars = S.rawCars.map(c => { const p = S.privs[c.id]; return {...asModel(c), cost: p ? p.cost : (c.cost ?? null), value: p ? p.value : (c.value ?? null)}; });
   renderGarage(); if(S.page==='bodega') renderBodega(); if(S.page==='business') renderBusiness();
+  prefetchCars(S.cars);
 }
 let privSyncing = false;
 async function syncPriv(){
