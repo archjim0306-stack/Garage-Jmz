@@ -265,8 +265,10 @@ input[type=range]{width:100%;accent-color:var(--ac)}
 .switch input:checked{background:var(--sale)}
 .switch input:checked::after{left:25px}
 .linkbox{margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--bg);font-size:.78em;word-break:break-all;color:var(--ac);font-family:Orbitron,monospace}
-#toast{position:fixed;left:50%;top:calc(14px + var(--sat));transform:translate(-50%,-140%);z-index:120;background:var(--sf2);color:var(--tx);padding:12px 16px;border-radius:14px;box-shadow:0 10px 30px #000a;border:1px solid color-mix(in srgb,var(--ac) 45%,transparent);max-width:92vw;font-size:.9em;transition:transform .3s}
-#toast.on{transform:translate(-50%,0)}
+#toast{position:fixed;left:50%;top:calc(14px + var(--sat));transform:translate(-50%,calc(-100% - 30px - var(--sat)));opacity:0;z-index:120;background:var(--sf2);color:var(--tx);padding:12px 16px;border-radius:14px;box-shadow:0 10px 30px #000a;border:1px solid color-mix(in srgb,var(--ac) 45%,transparent);max-width:92vw;font-size:.9em;transition:transform .3s,opacity .3s}
+#toast.on{transform:translate(-50%,0);opacity:1}
+.galmsg{text-align:center;font-size:.78em;color:var(--mu);min-height:1.2em}
+.galmsg button{background:none;border:0;color:var(--ac);font-weight:700;padding:4px 6px}
 #busy{position:fixed;inset:0;z-index:130;background:#0007;display:flex;align-items:center;justify-content:center}
 .spin{width:44px;height:44px;border-radius:50%;border:4px solid var(--sf2);border-top-color:var(--ac);animation:sp 0.8s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}
@@ -777,6 +779,48 @@ $('#grid').addEventListener('click', e => {
 });
 
 /* =====================================================================
+   FOTOS: cada foto en su propio documento (carga rápida y confiable)
+   ===================================================================== */
+const picCache = {};
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+function withTimeout(p, ms){ return Promise.race([p, new Promise((_,rej)=>setTimeout(()=>rej(new Error('tiempo agotado')), ms))]); }
+async function getRetry(col, id, tries = 4){
+  let last;
+  for(let a=0; a<tries; a++){
+    try{ return await withTimeout(DB.get(col, id), 9000 + a*6000); }
+    catch(e){ last = e; await sleep(700*(a+1)); }
+  }
+  throw last || new Error('No se pudo cargar');
+}
+// Devuelve las fotos completas [portada, ...extras]; onPic(i, src) avisa conforme llegan.
+async function loadPics(car, onPic){
+  const key = car.id + ':' + (car.picsAt || car.updatedAt || car.createdAt || 0);
+  if(picCache[key]){ picCache[key].forEach((s,i)=>onPic&&onPic(i,s)); return picCache[key]; }
+  let list;
+  if(car.nPics){
+    list = new Array(car.nPics).fill(null);
+    let failed = 0;
+    await Promise.all(list.map((_,i) => getRetry('carPics', car.id+'_'+i).then(d => { list[i] = d ? d.src : null; if(d && onPic) onPic(i, d.src); }).catch(()=>{ failed++; })));
+    if(failed) throw new Error(`No se pudieron cargar ${failed} foto(s)`);
+    list = list.filter(Boolean);
+  } else {
+    const im = await getRetry('carImgs', car.id);
+    list = im ? [im.cover, ...(im.images||[])].filter(Boolean) : [];
+    list.forEach((s,i)=>onPic&&onPic(i,s));
+  }
+  picCache[key] = list;
+  return list;
+}
+// Operaciones para guardar fotos nuevas y limpiar las anteriores
+function picOps(carId, pics, oldCar){
+  const ops = pics.map((src,i)=>({op:'set', col:'carPics', id:carId+'_'+i, data:{carId, i, src}}));
+  const oldN = oldCar?.nPics || 0;
+  for(let i=pics.length; i<oldN; i++) ops.push({op:'delete', col:'carPics', id:carId+'_'+i});
+  if(oldCar && !oldCar.nPics) ops.push({op:'delete', col:'carImgs', id:carId});
+  return ops;
+}
+
+/* =====================================================================
    MODAL genérico
    ===================================================================== */
 let modalOnClose = null;
@@ -797,7 +841,12 @@ function confirmBox(title, text, okLabel='Confirmar', cls='pr'){
 async function openCarForm(car){
   const editing = !!car;
   let cover = null, imgs = [];
-  if(editing){ busy(true); const im = await DB.get('carImgs', car.id).catch(()=>null); busy(false); cover = im?.cover || car.thumb || null; imgs = (im?.images || []).slice(); }
+  if(editing){
+    busy(true);
+    try{ const all = await loadPics(car); cover = all[0] || null; imgs = all.slice(1); }
+    catch(x){ busy(false); toast('⚠️ No se pudieron cargar las fotos de este auto. Revisa tu conexión e inténtalo de nuevo.', 4200); return; }
+    busy(false);
+  }
   const today = localDate();
   openModal(`<div class="sh-top"><b>${editing?'Editar auto':'Nuevo auto'}</b><button class="x" data-close>✕</button></div>
     <label class="f">Imagen de portada *</label>
@@ -856,11 +905,11 @@ async function openCarForm(car){
       const vr = $('#cValue').value, value = vr==='' ? null : Math.round(parseFloat(vr)*100)/100;
       const extra = {model:$('#cModel').value.trim(), series:$('#cSeries').value.trim(), year:$('#cYear').value, tags:[...tags], cond};
       if(editing){
-        await DB.batch([{op:'update', col:'cars', id:car.id, data:{name, date, thumb, ...extra, cost:null, value:null, updatedAt:Date.now()}}, {op:'set', col:'carPriv', id:privId(car.id), data:{owner:S.uid, carId:car.id, cost, value}}, {op:'set', col:'carImgs', id:car.id, data:{cover, images:imgs}}]);
+        await DB.batch([{op:'update', col:'cars', id:car.id, data:{name, date, thumb, ...extra, cost:null, value:null, nPics:1+imgs.length, picsAt:Date.now(), updatedAt:Date.now()}}, {op:'set', col:'carPriv', id:privId(car.id), data:{owner:S.uid, carId:car.id, cost, value}}, ...picOps(car.id, [cover, ...imgs], car)]);
         toast('✅ Auto actualizado');
       } else {
         const id = DB.newId('cars');
-        await DB.batch([{op:'set', col:'cars', id, data:{owner:S.uid, name, date, thumb, ...extra, likes:[], sale:null, share:(S.me?.shareOn && S.me.shareToken) || null, pub:!!(S.me?.shareOn && S.me.shareToken), createdAt:Date.now()}}, {op:'set', col:'carImgs', id, data:{cover, images:imgs}}, {op:'set', col:'carPriv', id:privId(id), data:{owner:S.uid, carId:id, cost, value}}]);
+        await DB.batch([{op:'set', col:'cars', id, data:{owner:S.uid, name, date, thumb, ...extra, likes:[], sale:null, share:(S.me?.shareOn && S.me.shareToken) || null, pub:!!(S.me?.shareOn && S.me.shareToken), nPics:1+imgs.length, picsAt:Date.now(), createdAt:Date.now()}}, ...picOps(id, [cover, ...imgs], null), {op:'set', col:'carPriv', id:privId(id), data:{owner:S.uid, carId:id, cost, value}}]);
         toast('🏁 ¡Auto guardado en tu garage!');
       }
       closeModal();
@@ -881,7 +930,7 @@ async function openCar(id, onClose){
   const sale = car.sale && car.sale.mode ? car.sale : null;
   const myPend = S.reqOut.find(r=>r.carId===id && r.status==='pending');
   openModal(`<div class="sh-top"><b>${esc(car.name)}</b><button class="x" data-close>✕</button></div>
-    <div class="gal" id="gal"><img src="${car.thumb}" alt=""></div><div class="dots" id="dots"></div>
+    <div class="gal" id="gal"><img src="${car.thumb}" alt=""></div><div class="dots" id="dots"></div><div class="galmsg" id="galMsg"></div>
     <div class="kv">
       <div><small>Fecha de compra</small><b>${fdate(car.date)}</b></div>
       ${isOwner ? `<div><small>Costo</small><b>${money(car.cost)}</b></div>` : `<div><small>Me gusta</small><b id="dLikes">♥ ${(car.likes||[]).length}</b></div>`}
@@ -899,13 +948,22 @@ async function openCar(id, onClose){
       ${sale && sale.mode==='fixed' ? `<button class="btn ok" id="dBuy">🛒 Comprar por ${money(sale.price)}</button>` : ''}
       ${sale && sale.mode==='offer' ? `<div class="row"><input class="in" id="dAmt" type="number" inputmode="decimal" min="1" placeholder="Tu oferta $"><button class="btn ok" id="dOffer" style="flex:none">Ofrecer</button></div>` : ''}`}`}
     </div>`, onClose);
-  DB.get('carImgs', id).then(im => {
-    if(!im || !$('#gal')) return;
-    const list = [im.cover, ...(im.images||[])].filter(Boolean);
-    $('#gal').innerHTML = list.map(s=>`<img src="${s}" alt="">`).join('');
-    const dots = $('#dots'); dots.innerHTML = list.length>1 ? list.map((_,i)=>`<i class="${i?'':'on'}"></i>`).join('') : '';
-    $('#gal').onscroll = () => { const g=$('#gal'); const i=Math.round(g.scrollLeft/g.clientWidth); [...dots.children].forEach((d,k)=>d.classList.toggle('on',k===i)); };
-  }).catch(()=>{});
+  const showGallery = () => {
+    const gal = $('#gal'); if(!gal) return;
+    const n = car.nPics || 0;
+    if(n){ gal.innerHTML = Array.from({length:n},(_,i)=>`<img data-i="${i}" src="${i===0?car.thumb:'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=='}" alt="">`).join(''); }
+    const dots = $('#dots'); dots.innerHTML = n>1 ? Array.from({length:n},(_,i)=>`<i class="${i?'':'on'}"></i>`).join('') : '';
+    gal.onscroll = () => { const i=Math.round(gal.scrollLeft/gal.clientWidth); [...dots.children].forEach((d,k)=>d.classList.toggle('on',k===i)); };
+    const msg = $('#galMsg'); msg.innerHTML = 'Cargando fotos…';
+    loadPics(car, (i, src) => { const im = gal.querySelector(`img[data-i="${i}"]`); if(im) im.src = src; })
+      .then(list => {
+        if(!$('#gal')) return;
+        if(!n){ gal.innerHTML = list.map(s=>`<img src="${s}" alt="">`).join(''); dots.innerHTML = list.length>1 ? list.map((_,i)=>`<i class="${i?'':'on'}"></i>`).join('') : ''; }
+        msg.innerHTML = '';
+      })
+      .catch(() => { if(!$('#galMsg')) return; msg.innerHTML = `No se pudieron cargar todas las fotos. <button id="galRetry">Reintentar</button>`; $('#galRetry').onclick = showGallery; });
+  };
+  showGallery();
   if(S.pub){ /* sólo lectura */ }
   else if(isOwner){
     $('#dEdit').onclick = () => { modalOnClose=null; closeModal(); onClose&&onClose(); openCarForm(car); };
@@ -916,7 +974,7 @@ async function openCar(id, onClose){
       busy(true);
       try{
         const pend = S.reqIn.filter(r=>r.carId===car.id && r.status==='pending').map(r=>({op:'update',col:'requests',id:r.id,data:{status:'rejected', note:'El auto fue retirado', decidedAt:Date.now()}}));
-        await DB.batch([...pend, {op:'delete',col:'carPriv',id:privId(car.id)}, {op:'delete',col:'carImgs',id:car.id}, {op:'delete',col:'cars',id:car.id}]);
+        await DB.batch([...pend, {op:'delete',col:'carPriv',id:privId(car.id)}, ...(car.nPics ? Array.from({length:car.nPics},(_,i)=>({op:'delete',col:'carPics',id:car.id+'_'+i})) : [{op:'delete',col:'carImgs',id:car.id}]), {op:'delete',col:'cars',id:car.id}]);
         toast('🗑 Auto eliminado');
       }catch(x){ toast('⚠️ '+x.message); }
       busy(false);
